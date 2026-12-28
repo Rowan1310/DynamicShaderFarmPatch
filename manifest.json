@@ -1,0 +1,9 @@
+{
+  "Name": "Dynamic Shader Farm Patch",
+  "Author": "Rowan1310",
+  "Version": "0.1.0",
+  "Description": "Inspects Dynamic Shader internals to build a safe Farm-only configuration patch.",
+  "UniqueID": "Rowan1310.DynamicShaderFarmPatch",
+  "EntryDll": "DynamicShaderFarmPatch.dll",
+  "MinimumApiVersion": "4.3.2"
+}
