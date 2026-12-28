@@ -1,7 +1,7 @@
 
-using System.Reflection;
 using System.Collections;
 using System.Globalization;
+using System.Reflection;
 using StardewModdingAPI;
 using StardewModdingAPI.Events;
 
@@ -15,10 +15,16 @@ internal sealed class ModEntry : Mod
     private const BindingFlags InstanceFlags =
         BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
 
+    private bool wasOnFarm;
+
     public override void Entry(IModHelper helper)
     {
         helper.Events.GameLoop.GameLaunched += OnGameLaunched;
-        Monitor.Log("Dynamic Shader live-config inspection probe loaded.", LogLevel.Info);
+        helper.Events.Player.Warped += OnWarped;
+
+        Monitor.Log(
+            "Dynamic Shader Farm Patch probe loaded. Warp monitoring enabled.",
+            LogLevel.Info);
     }
 
     private void OnGameLaunched(object? sender, GameLaunchedEventArgs e)
@@ -70,6 +76,32 @@ internal sealed class ModEntry : Mod
         }
     }
 
+    private void OnWarped(object? sender, WarpedEventArgs e)
+    {
+        string oldName = e.OldLocation?.NameOrUniqueName ?? "<null>";
+        string newName = e.NewLocation?.NameOrUniqueName ?? "<null>";
+
+        bool nowOnFarm = string.Equals(
+            newName,
+            "Farm",
+            StringComparison.OrdinalIgnoreCase);
+
+        Monitor.Log(
+            $"WARP DETECTED: {oldName} -> {newName}",
+            LogLevel.Info);
+
+        if (!wasOnFarm && nowOnFarm)
+        {
+            Monitor.Log("FARM ENTER DETECTED.", LogLevel.Info);
+        }
+        else if (wasOnFarm && !nowOnFarm)
+        {
+            Monitor.Log("FARM EXIT DETECTED.", LogLevel.Info);
+        }
+
+        wasOnFarm = nowOnFarm;
+    }
+
     private void DumpMembers(object instance, string prefix, int depth)
     {
         if (depth > 1)
@@ -92,8 +124,13 @@ internal sealed class ModEntry : Mod
             try
             {
                 object? value = getter.Invoke(instance, null);
-                LogValue(prefix + ".PROPERTY", property.Name,
-                    property.PropertyType, value, depth);
+
+                LogValue(
+                    prefix + ".PROPERTY",
+                    property.Name,
+                    property.PropertyType,
+                    value,
+                    depth);
             }
             catch (Exception ex)
             {
@@ -114,8 +151,13 @@ internal sealed class ModEntry : Mod
             try
             {
                 object? value = field.GetValue(instance);
-                LogValue(prefix + ".FIELD", field.Name,
-                    field.FieldType, value, depth);
+
+                LogValue(
+                    prefix + ".FIELD",
+                    field.Name,
+                    field.FieldType,
+                    value,
+                    depth);
             }
             catch (Exception ex)
             {
@@ -138,17 +180,23 @@ internal sealed class ModEntry : Mod
         string valueText;
 
         if (value is null)
+        {
             valueText = "<null>";
+        }
         else if (value is string s)
+        {
             valueText = "\"" + s + "\"";
-        else if (value is IFormattable formattable &&
-            (declaredType.IsPrimitive ||
-             declaredType.IsEnum ||
-             declaredType == typeof(decimal)))
+        }
+        else if (value is IFormattable formattable)
+        {
             valueText = formattable.ToString(
-                null, CultureInfo.InvariantCulture) ?? "<value>";
+                null,
+                CultureInfo.InvariantCulture) ?? "<value>";
+        }
         else
-            valueText = "<" + value.GetType().FullName + ">";
+        {
+            valueText = value.ToString() ?? "<value>";
+        }
 
         Monitor.Log(
             prefix + ": " + name +
