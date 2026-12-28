@@ -1,0 +1,71 @@
+name: Build Dynamic Shader Farm Patch
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 9.0.x
+
+      - name: Download Stardew game references
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p game-libs
+
+          BASE_URL="https://raw.githubusercontent.com/Rowan1310/UltraSmoothAndroid/main/game-libs"
+
+          FILES=(
+            "Stardew Valley.dll"
+            "StardewModdingAPI.dll"
+            "StardewValley.GameData.dll"
+            "SMAPI.Toolkit.CoreInterfaces.dll"
+            "0Harmony.dll"
+            "MonoGame.Framework.dll"
+            "xTile.dll"
+          )
+
+          for file in "${FILES[@]}"; do
+            url_file="${file// /%20}"
+            echo "Downloading: $file"
+            curl -fL --retry 3 --retry-delay 2 \
+              "$BASE_URL/$url_file" \
+              -o "game-libs/$file"
+          done
+
+      - name: Restore
+        run: dotnet restore DynamicShaderFarmPatch.csproj
+
+      - name: Build
+        run: dotnet build DynamicShaderFarmPatch.csproj --configuration Release --no-restore
+
+      - name: Prepare mod package
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p output/DynamicShaderFarmPatch
+
+          cp bin/Release/net9.0/DynamicShaderFarmPatch.dll \
+            output/DynamicShaderFarmPatch/
+
+          cp manifest.json output/DynamicShaderFarmPatch/
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DynamicShaderFarmPatch-0.1.0
+          path: output/DynamicShaderFarmPatch/
