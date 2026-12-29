@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Reflection;
 using StardewModdingAPI;
 using StardewModdingAPI.Events;
+using StardewValley;
 
 namespace DynamicShaderFarmPatch;
 
@@ -15,19 +16,40 @@ internal sealed class ModEntry : Mod
     private const BindingFlags InstanceFlags =
         BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
 
+    private object? liveConfig;
     private bool wasOnFarm;
+    private bool hasLocationState;
 
     public override void Entry(IModHelper helper)
     {
         helper.Events.GameLoop.GameLaunched += OnGameLaunched;
+        helper.Events.GameLoop.SaveLoaded += OnSaveLoaded;
         helper.Events.Player.Warped += OnWarped;
 
         Monitor.Log(
-            "Dynamic Shader Farm Patch probe loaded. Warp monitoring enabled.",
+            "Dynamic Shader Farm Patch audit loaded. Config and location monitoring enabled.",
             LogLevel.Info);
     }
 
     private void OnGameLaunched(object? sender, GameLaunchedEventArgs e)
+    {
+        TryInspectLiveConfig();
+    }
+
+    private void OnSaveLoaded(object? sender, SaveLoadedEventArgs e)
+    {
+        string locationName =
+            Game1.currentLocation?.NameOrUniqueName ?? "<null>";
+
+        wasOnFarm = IsFarmLocation(locationName);
+        hasLocationState = true;
+
+        Monitor.Log(
+            $"INITIAL LOCATION STATE: {locationName} | onFarm={wasOnFarm}",
+            LogLevel.Info);
+    }
+
+    private void TryInspectLiveConfig()
     {
         try
         {
@@ -39,18 +61,22 @@ internal sealed class ModEntry : Mod
 
             if (assembly is null)
             {
-                Monitor.Log("DynamicShader assembly not found.", LogLevel.Warn);
+                Monitor.Log(
+                    "DynamicShader assembly not found.",
+                    LogLevel.Warn);
                 return;
             }
 
-            Type? entryType = assembly.GetType("DynamicShader.ModEntry", false);
+            Type? entryType =
+                assembly.GetType("DynamicShader.ModEntry", false);
+
             PropertyInfo? configProperty =
                 entryType?.GetProperty("Config", StaticFlags);
 
             MethodInfo? getter = configProperty?.GetGetMethod(true);
-            object? config = getter?.Invoke(null, null);
+            liveConfig = getter?.Invoke(null, null);
 
-            if (config is null)
+            if (liveConfig is null)
             {
                 Monitor.Log(
                     "DynamicShader.ModEntry.Config is null or inaccessible.",
@@ -58,14 +84,17 @@ internal sealed class ModEntry : Mod
                 return;
             }
 
+            Type configType = liveConfig.GetType();
+
             Monitor.Log(
-                "LIVE CONFIG TYPE: " + config.GetType().FullName,
+                "LIVE CONFIG TYPE: " + configType.FullName,
                 LogLevel.Info);
 
-            DumpMembers(config, "CONFIG", 0);
+            AuditConfigProperties(configType);
+            DumpMembers(liveConfig, "CONFIG", 0);
 
             Monitor.Log(
-                "Inspection finished. No DynamicShader values were changed.",
+                "Config audit finished. No DynamicShader values were changed.",
                 LogLevel.Info);
         }
         catch (Exception ex)
@@ -76,19 +105,72 @@ internal sealed class ModEntry : Mod
         }
     }
 
-    private void OnWarped(object? sender, WarpedEventArgs e)
+    private void AuditConfigProperties(Type configType)
     {
-        string oldName = e.OldLocation?.NameOrUniqueName ?? "<null>";
-        string newName = e.NewLocation?.NameOrUniqueName ?? "<null>";
+        Monitor.Log(
+            "CONFIG PROPERTY ACCESS AUDIT BEGIN",
+            LogLevel.Info);
 
-        bool nowOnFarm = string.Equals(
-            newName,
-            "Farm",
-            StringComparison.OrdinalIgnoreCase);
+        foreach (PropertyInfo property in
+            configType.GetProperties(InstanceFlags).OrderBy(p => p.Name))
+        {
+            MethodInfo? getter = property.GetGetMethod(true);
+            MethodInfo? setter = property.GetSetMethod(true);
+
+            string getterAccess = DescribeAccess(getter);
+            string setterAccess = DescribeAccess(setter);
+
+            FieldInfo? backingField = configType.GetField(
+                "<" + property.Name + ">k__BackingField",
+                InstanceFlags);
+
+            Monitor.Log(
+                $"CONFIG ACCESS: {property.Name}" +
+                $" | type={property.PropertyType.FullName}" +
+                $" | getter={getterAccess}" +
+                $" | setter={setterAccess}" +
+                $" | autoPropertyBackingField={(backingField is not null)}",
+                LogLevel.Info);
+        }
 
         Monitor.Log(
-            $"WARP DETECTED: {oldName} -> {newName}",
+            "CONFIG PROPERTY ACCESS AUDIT END",
             LogLevel.Info);
+    }
+
+    private static string DescribeAccess(MethodInfo? method)
+    {
+        if (method is null)
+            return "<none>";
+
+        string visibility =
+            method.IsPublic ? "public" :
+            method.IsFamily ? "protected" :
+            method.IsAssembly ? "internal" :
+            method.IsPrivate ? "private" : "non-public";
+
+        return visibility + (method.IsStatic ? " static" : " instance");
+    }
+
+    private void OnWarped(object? sender, WarpedEventArgs e)
+    {
+        string oldName =
+            e.OldLocation?.NameOrUniqueName ?? "<null>";
+
+        string newName =
+            e.NewLocation?.NameOrUniqueName ?? "<null>";
+
+        bool nowOnFarm = IsFarmLocation(newName);
+
+        Monitor.Log(
+            $"WARP DETECTED: {oldName} -> {newName} | onFarm={nowOnFarm}",
+            LogLevel.Info);
+
+        if (!hasLocationState)
+        {
+            wasOnFarm = IsFarmLocation(oldName);
+            hasLocationState = true;
+        }
 
         if (!wasOnFarm && nowOnFarm)
         {
@@ -100,6 +182,14 @@ internal sealed class ModEntry : Mod
         }
 
         wasOnFarm = nowOnFarm;
+    }
+
+    private static bool IsFarmLocation(string locationName)
+    {
+        return string.Equals(
+            locationName,
+            "Farm",
+            StringComparison.OrdinalIgnoreCase);
     }
 
     private void DumpMembers(object instance, string prefix, int depth)
