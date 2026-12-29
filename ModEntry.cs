@@ -1,6 +1,4 @@
 
-using System.Collections;
-using System.Globalization;
 using System.Reflection;
 using StardewModdingAPI;
 using StardewModdingAPI.Events;
@@ -11,60 +9,99 @@ namespace DynamicShaderFarmPatch;
 internal sealed class ModEntry : Mod
 {
     private const BindingFlags StaticFlags =
-        BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+        BindingFlags.Public |
+        BindingFlags.NonPublic |
+        BindingFlags.Static;
 
     private const BindingFlags InstanceFlags =
-        BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+        BindingFlags.Public |
+        BindingFlags.NonPublic |
+        BindingFlags.Instance;
 
     private object? liveConfig;
-    private bool wasOnFarm;
-    private bool hasLocationState;
+
+    private readonly Dictionary<PropertyInfo, bool> originalValues = new();
+
+    private bool farmModeActive;
 
     public override void Entry(IModHelper helper)
     {
         helper.Events.GameLoop.GameLaunched += OnGameLaunched;
         helper.Events.GameLoop.SaveLoaded += OnSaveLoaded;
         helper.Events.Player.Warped += OnWarped;
+        helper.Events.GameLoop.ReturnedToTitle += OnReturnedToTitle;
 
         Monitor.Log(
-            "Dynamic Shader Farm Patch audit loaded. Config and location monitoring enabled.",
+            "Dynamic Shader Farm Patch loaded. Farm-only shader disabling enabled.",
             LogLevel.Info);
     }
 
     private void OnGameLaunched(object? sender, GameLaunchedEventArgs e)
     {
-        TryInspectLiveConfig();
+        TryGetLiveConfig();
     }
 
     private void OnSaveLoaded(object? sender, SaveLoadedEventArgs e)
     {
-        string locationName =
-            Game1.currentLocation?.NameOrUniqueName ?? "<null>";
+        bool onFarm = IsFarm(Game1.currentLocation?.NameOrUniqueName);
 
-        wasOnFarm = IsFarmLocation(locationName);
-        hasLocationState = true;
-
-        Monitor.Log(
-            $"INITIAL LOCATION STATE: {locationName} | onFarm={wasOnFarm}",
-            LogLevel.Info);
+        UpdateFarmMode(onFarm);
     }
 
-    private void TryInspectLiveConfig()
+    private void OnWarped(object? sender, WarpedEventArgs e)
+    {
+        bool onFarm = IsFarm(e.NewLocation?.NameOrUniqueName);
+
+        UpdateFarmMode(onFarm);
+    }
+
+    private void OnReturnedToTitle(object? sender, ReturnedToTitleEventArgs e)
+    {
+        RestoreOriginalConfig();
+
+        farmModeActive = false;
+        liveConfig = null;
+    }
+
+    private static bool IsFarm(string? locationName)
+    {
+        return string.Equals(
+            locationName,
+            "Farm",
+            StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void UpdateFarmMode(bool onFarm)
+    {
+        if (onFarm)
+        {
+            DisableShadersOnFarm();
+        }
+        else
+        {
+            RestoreOriginalConfig();
+        }
+    }
+
+    private bool TryGetLiveConfig()
     {
         try
         {
-            Assembly? assembly = AppDomain.CurrentDomain.GetAssemblies()
-                .FirstOrDefault(a => string.Equals(
-                    a.GetName().Name,
-                    "DynamicShader",
-                    StringComparison.OrdinalIgnoreCase));
+            Assembly? assembly = AppDomain.CurrentDomain
+                .GetAssemblies()
+                .FirstOrDefault(a =>
+                    string.Equals(
+                        a.GetName().Name,
+                        "DynamicShader",
+                        StringComparison.OrdinalIgnoreCase));
 
             if (assembly is null)
             {
                 Monitor.Log(
                     "DynamicShader assembly not found.",
                     LogLevel.Warn);
-                return;
+
+                return false;
             }
 
             Type? entryType =
@@ -73,247 +110,116 @@ internal sealed class ModEntry : Mod
             PropertyInfo? configProperty =
                 entryType?.GetProperty("Config", StaticFlags);
 
-            MethodInfo? getter = configProperty?.GetGetMethod(true);
-            liveConfig = getter?.Invoke(null, null);
+            liveConfig = configProperty?.GetValue(null);
 
             if (liveConfig is null)
             {
                 Monitor.Log(
-                    "DynamicShader.ModEntry.Config is null or inaccessible.",
+                    "DynamicShader configuration is unavailable.",
                     LogLevel.Warn);
-                return;
+
+                return false;
             }
 
-            Type configType = liveConfig.GetType();
-
-            Monitor.Log(
-                "LIVE CONFIG TYPE: " + configType.FullName,
-                LogLevel.Info);
-
-            AuditConfigProperties(configType);
-            DumpMembers(liveConfig, "CONFIG", 0);
-
-            Monitor.Log(
-                "Config audit finished. No DynamicShader values were changed.",
-                LogLevel.Info);
+            return true;
         }
         catch (Exception ex)
         {
             Monitor.Log(
-                "Live config inspection failed: " + ex,
+                "Failed to access DynamicShader configuration: " + ex,
                 LogLevel.Error);
+
+            return false;
         }
     }
 
-    private void AuditConfigProperties(Type configType)
+    private void DisableShadersOnFarm()
     {
-        Monitor.Log(
-            "CONFIG PROPERTY ACCESS AUDIT BEGIN",
-            LogLevel.Info);
-
-        foreach (PropertyInfo property in
-            configType.GetProperties(InstanceFlags).OrderBy(p => p.Name))
-        {
-            MethodInfo? getter = property.GetGetMethod(true);
-            MethodInfo? setter = property.GetSetMethod(true);
-
-            string getterAccess = DescribeAccess(getter);
-            string setterAccess = DescribeAccess(setter);
-
-            FieldInfo? backingField = configType.GetField(
-                "<" + property.Name + ">k__BackingField",
-                InstanceFlags);
-
-            Monitor.Log(
-                $"CONFIG ACCESS: {property.Name}" +
-                $" | type={property.PropertyType.FullName}" +
-                $" | getter={getterAccess}" +
-                $" | setter={setterAccess}" +
-                $" | autoPropertyBackingField={(backingField is not null)}",
-                LogLevel.Info);
-        }
-
-        Monitor.Log(
-            "CONFIG PROPERTY ACCESS AUDIT END",
-            LogLevel.Info);
-    }
-
-    private static string DescribeAccess(MethodInfo? method)
-    {
-        if (method is null)
-            return "<none>";
-
-        string visibility =
-            method.IsPublic ? "public" :
-            method.IsFamily ? "protected" :
-            method.IsAssembly ? "internal" :
-            method.IsPrivate ? "private" : "non-public";
-
-        return visibility + (method.IsStatic ? " static" : " instance");
-    }
-
-    private void OnWarped(object? sender, WarpedEventArgs e)
-    {
-        string oldName =
-            e.OldLocation?.NameOrUniqueName ?? "<null>";
-
-        string newName =
-            e.NewLocation?.NameOrUniqueName ?? "<null>";
-
-        bool nowOnFarm = IsFarmLocation(newName);
-
-        Monitor.Log(
-            $"WARP DETECTED: {oldName} -> {newName} | onFarm={nowOnFarm}",
-            LogLevel.Info);
-
-        if (!hasLocationState)
-        {
-            wasOnFarm = IsFarmLocation(oldName);
-            hasLocationState = true;
-        }
-
-        if (!wasOnFarm && nowOnFarm)
-        {
-            Monitor.Log("FARM ENTER DETECTED.", LogLevel.Info);
-        }
-        else if (wasOnFarm && !nowOnFarm)
-        {
-            Monitor.Log("FARM EXIT DETECTED.", LogLevel.Info);
-        }
-
-        wasOnFarm = nowOnFarm;
-    }
-
-    private static bool IsFarmLocation(string locationName)
-    {
-        return string.Equals(
-            locationName,
-            "Farm",
-            StringComparison.OrdinalIgnoreCase);
-    }
-
-    private void DumpMembers(object instance, string prefix, int depth)
-    {
-        if (depth > 1)
+        if (!TryGetLiveConfig())
             return;
 
-        Type type = instance.GetType();
-        int count = 0;
+        if (farmModeActive)
+            return;
+
+        Type configType = liveConfig!.GetType();
+
+        originalValues.Clear();
+
+        int changedCount = 0;
 
         foreach (PropertyInfo property in
-            type.GetProperties(InstanceFlags).OrderBy(p => p.Name))
+            configType.GetProperties(InstanceFlags))
         {
-            if (++count > 160)
-                break;
+            if (property.PropertyType != typeof(bool))
+                continue;
 
-            MethodInfo? getter = property.GetGetMethod(true);
+            if (!property.Name.StartsWith(
+                "Enable",
+                StringComparison.OrdinalIgnoreCase))
+                continue;
 
-            if (getter is null || getter.GetParameters().Length != 0)
+            MethodInfo? getter = property.GetGetMethod();
+            MethodInfo? setter = property.GetSetMethod();
+
+            if (getter is null || setter is null)
                 continue;
 
             try
             {
-                object? value = getter.Invoke(instance, null);
+                bool originalValue =
+                    (bool)(property.GetValue(liveConfig) ?? false);
 
-                LogValue(
-                    prefix + ".PROPERTY",
-                    property.Name,
-                    property.PropertyType,
-                    value,
-                    depth);
+                originalValues[property] = originalValue;
+
+                if (originalValue)
+                {
+                    property.SetValue(liveConfig, false);
+                    changedCount++;
+                }
             }
             catch (Exception ex)
             {
                 Monitor.Log(
-                    prefix + ".PROPERTY " + property.Name +
-                    " getter failed: " + ex.GetType().Name +
-                    ": " + ex.Message,
+                    $"Could not disable {property.Name}: {ex.Message}",
                     LogLevel.Warn);
             }
         }
 
-        foreach (FieldInfo field in
-            type.GetFields(InstanceFlags).OrderBy(f => f.Name))
-        {
-            if (++count > 200)
-                break;
-
-            try
-            {
-                object? value = field.GetValue(instance);
-
-                LogValue(
-                    prefix + ".FIELD",
-                    field.Name,
-                    field.FieldType,
-                    value,
-                    depth);
-            }
-            catch (Exception ex)
-            {
-                Monitor.Log(
-                    prefix + ".FIELD " + field.Name +
-                    " read failed: " + ex.GetType().Name +
-                    ": " + ex.Message,
-                    LogLevel.Warn);
-            }
-        }
-    }
-
-    private void LogValue(
-        string prefix,
-        string name,
-        Type declaredType,
-        object? value,
-        int depth)
-    {
-        string valueText;
-
-        if (value is null)
-        {
-            valueText = "<null>";
-        }
-        else if (value is string s)
-        {
-            valueText = "\"" + s + "\"";
-        }
-        else if (value is IFormattable formattable)
-        {
-            valueText = formattable.ToString(
-                null,
-                CultureInfo.InvariantCulture) ?? "<value>";
-        }
-        else
-        {
-            valueText = value.ToString() ?? "<value>";
-        }
+        farmModeActive = true;
 
         Monitor.Log(
-            prefix + ": " + name +
-            " | declared=" + declaredType.FullName +
-            " | value=" + valueText,
+            $"Farm mode activated. Disabled {changedCount} DynamicShader effects. " +
+            $"Saved {originalValues.Count} original settings.",
             LogLevel.Info);
-
-        if (depth == 0 &&
-            value is not null &&
-            ShouldInspectNested(value.GetType()))
-        {
-            DumpMembers(value, name, depth + 1);
-        }
     }
 
-    private static bool ShouldInspectNested(Type type)
+    private void RestoreOriginalConfig()
     {
-        if (type.IsPrimitive ||
-            type.IsEnum ||
-            type == typeof(string))
-            return false;
+        if (!farmModeActive || liveConfig is null)
+            return;
 
-        if (typeof(IEnumerable).IsAssignableFrom(type))
-            return false;
+        int restoredCount = 0;
 
-        return type.Namespace?.StartsWith(
-            "DynamicShader",
-            StringComparison.Ordinal) == true;
+        foreach (KeyValuePair<PropertyInfo, bool> entry in originalValues)
+        {
+            try
+            {
+                entry.Key.SetValue(liveConfig, entry.Value);
+                restoredCount++;
+            }
+            catch (Exception ex)
+            {
+                Monitor.Log(
+                    $"Could not restore {entry.Key.Name}: {ex.Message}",
+                    LogLevel.Warn);
+            }
+        }
+
+        originalValues.Clear();
+        farmModeActive = false;
+
+        Monitor.Log(
+            $"Farm mode disabled. Restored {restoredCount} original DynamicShader settings.",
+            LogLevel.Info);
     }
 }
